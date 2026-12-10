@@ -1,6 +1,8 @@
 use duckdb::Connection;
+use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
@@ -12,6 +14,7 @@ pub struct TorrentRow {
     size: String,
     date: String,
     forum: String,
+    subcategory: String,
     category: String,
 }
 
@@ -27,8 +30,10 @@ fn get_db_path(app: &AppHandle) -> PathBuf {
 fn init_duckdb_schema(conn: &Connection) -> Result<(), duckdb::Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS category (code_category INTEGER PRIMARY KEY, name_category TEXT, load_category BOOLEAN);
-         CREATE TABLE IF NOT EXISTS forum (code_forum INTEGER PRIMARY KEY, name_forum TEXT, category_id INTEGER);
-         CREATE TABLE IF NOT EXISTS torrent (file_id BIGINT PRIMARY KEY, hash_info TEXT, title TEXT, size_b BIGINT, date_reg TEXT, forum_id INTEGER);",
+         CREATE TABLE IF NOT EXISTS forum (code_forum INTEGER PRIMARY KEY, name_forum TEXT, category_id INTEGER, subcategory TEXT);
+         ALTER TABLE forum ADD COLUMN IF NOT EXISTS subcategory TEXT;
+         CREATE TABLE IF NOT EXISTS torrent (file_id BIGINT PRIMARY KEY, hash_info TEXT, title TEXT, size_b BIGINT, date_reg TEXT, forum_id INTEGER);
+         CREATE TABLE IF NOT EXISTS torrent_description (file_id BIGINT PRIMARY KEY, content_gz BLOB);",
     )
 }
 
@@ -47,7 +52,7 @@ async fn import_sqlite(app: AppHandle, sqlite_path: PathBuf) -> Result<String, S
          ATTACH '{}' AS sqlite_db (TYPE SQLITE);
          BEGIN TRANSACTION;
          INSERT OR IGNORE INTO category SELECT * FROM sqlite_db.category;
-         INSERT OR IGNORE INTO forum SELECT * FROM sqlite_db.forum;
+         INSERT OR IGNORE INTO forum (code_forum, name_forum, category_id) SELECT code_forum, name_forum, category_id FROM sqlite_db.forum;
          INSERT OR IGNORE INTO torrent SELECT * FROM sqlite_db.torrent;
          COMMIT;
          DETACH sqlite_db;",
@@ -61,20 +66,61 @@ async fn import_sqlite(app: AppHandle, sqlite_path: PathBuf) -> Result<String, S
 }
 
 #[tauri::command]
-async fn get_forums_by_category(
+async fn get_subcategories_by_category(
     app: AppHandle,
     category: String,
 ) -> Result<serde_json::Value, String> {
     let db_path = get_db_path(&app);
     let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+    init_duckdb_schema(&conn).map_err(|e| e.to_string())?;
 
-    let mut query = "SELECT name_forum FROM forum WHERE name_forum IS NOT NULL".to_string();
+    let mut query =
+        "SELECT DISTINCT subcategory FROM forum WHERE subcategory IS NOT NULL AND subcategory != ''"
+            .to_string();
     let mut params: Vec<String> = Vec::new();
 
-    // Если категория выбрана, фильтруем форумы по ней
     if !category.is_empty() {
         query.push_str(" AND category_id = ?");
         params.push(category);
+    }
+    query.push_str(" ORDER BY subcategory ASC");
+
+    let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
+    let param_slices: Vec<&str> = params.iter().map(|s| s.as_str()).collect();
+
+    let rows = stmt
+        .query_map(duckdb::params_from_iter(param_slices.iter()), |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|e| e.to_string())?;
+
+    let subcategories: Vec<String> = rows.filter_map(|r| r.ok()).collect();
+    Ok(serde_json::json!(subcategories))
+}
+
+#[tauri::command]
+async fn get_forums_by_category(
+    app: AppHandle,
+    category: String,
+    subcategory: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let db_path = get_db_path(&app);
+    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+    init_duckdb_schema(&conn).map_err(|e| e.to_string())?;
+
+    let mut query =
+        "SELECT DISTINCT name_forum FROM forum WHERE name_forum IS NOT NULL".to_string();
+    let mut params: Vec<String> = Vec::new();
+
+    if !category.is_empty() {
+        query.push_str(" AND category_id = ?");
+        params.push(category);
+    }
+    if let Some(subcat) = subcategory {
+        if !subcat.is_empty() {
+            query.push_str(" AND subcategory = ?");
+            params.push(subcat);
+        }
     }
     query.push_str(" ORDER BY name_forum ASC");
 
@@ -92,10 +138,40 @@ async fn get_forums_by_category(
 }
 
 #[tauri::command]
+async fn get_torrent_description(app: AppHandle, file_id: i64) -> Result<Option<String>, String> {
+    let db_path = get_db_path(&app);
+    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+    init_duckdb_schema(&conn).map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare("SELECT content_gz FROM torrent_description WHERE file_id = ?")
+        .map_err(|e| e.to_string())?;
+
+    let blob_opt: Option<Vec<u8>> = match stmt.query_row([file_id], |row| row.get(0)) {
+        Ok(bytes) => Some(bytes),
+        Err(duckdb::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+
+    match blob_opt {
+        Some(bytes) if !bytes.is_empty() => {
+            let mut decoder = ZlibDecoder::new(bytes.as_slice());
+            let mut text = String::new();
+            decoder
+                .read_to_string(&mut text)
+                .map_err(|e| format!("Ошибка распаковки описания: {}", e))?;
+            Ok(Some(text))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[tauri::command]
 async fn get_data(
     app: AppHandle,
     search: String,
     category: String,
+    subcategory: Option<String>,
     forum: String,
     preset: String,
     limit: u32,
@@ -118,6 +194,12 @@ async fn get_data(
     if !category.is_empty() {
         filter_conditions.push_str(" AND c.code_category = ? ");
         query_params.push(category);
+    }
+    if let Some(subcat) = subcategory {
+        if !subcat.is_empty() {
+            filter_conditions.push_str(" AND f.subcategory = ? ");
+            query_params.push(subcat);
+        }
     }
     if !forum.is_empty() {
         // Так как из JS передается текстовое название форума, фильтруем по name_forum
@@ -143,7 +225,6 @@ async fn get_data(
     let count_query = format!("SELECT COUNT(*){}{}", from_clause, filter_conditions);
     let mut count_stmt = conn.prepare(&count_query).map_err(|e| e.to_string())?;
 
-    // Преобразуем вектор String в слайс ссылок для DuckDB params_from_iter
     let param_slices: Vec<&str> = query_params.iter().map(|s| s.as_str()).collect();
 
     let total: i64 = count_stmt
@@ -169,7 +250,7 @@ async fn get_data(
     let data_query = format!(
         "SELECT t.file_id, t.hash_info, t.title, 
          CASE WHEN t.size_b >= 1073741824 THEN ROUND(t.size_b / 1073741824.0, 2) || ' ГБ' ELSE ROUND(t.size_b / 1048576.0, 2) || ' МБ' END,
-         t.date_reg, f.name_forum, c.name_category 
+         t.date_reg, COALESCE(f.name_forum, ''), COALESCE(f.subcategory, ''), COALESCE(c.name_category, '') 
          {} {} ORDER BY {} {} LIMIT {} OFFSET {}",
         from_clause, filter_conditions, sql_order_field, order_direction, limit, offset
     );
@@ -184,12 +265,12 @@ async fn get_data(
                 size: row.get(3)?,
                 date: row.get(4)?,
                 forum: row.get(5)?,
-                category: row.get(6)?,
+                subcategory: row.get(6)?,
+                category: row.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;
 
-    // Сборка коллекции отфильтрованных торрентов
     let torrents: Vec<TorrentRow> = rows.filter_map(|r| r.ok()).collect();
 
     // 3. Выборка уникальных категорий для выпадающего списка
@@ -208,7 +289,6 @@ async fn get_data(
 
     let categories: Vec<_> = cat_rows.filter_map(|r| r.ok()).collect();
 
-    // Возвращаем итоговый JSON пакет на фронтенд
     Ok(serde_json::json!({ "total": total, "torrents": torrents, "categories": categories }))
 }
 
@@ -234,7 +314,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             import_sqlite,
             get_data,
-            get_forums_by_category
+            get_subcategories_by_category,
+            get_forums_by_category,
+            get_torrent_description
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

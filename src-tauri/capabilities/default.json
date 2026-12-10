@@ -19,6 +19,9 @@
           "url": "https://*"
         },
         {
+          "url": "http://*"
+        },
+        {
           "url": "magnet:*"
         }
       ]

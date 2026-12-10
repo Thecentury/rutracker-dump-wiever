@@ -75,3 +75,49 @@
 
 ---
 
+### 🍎 Сборка под macOS
+
+1. Убедитесь, что установлены **Xcode** (или Command Line Tools), **Node.js** и **Rust** (`cargo`).
+2. Установите JS-зависимости и соберите приложение:
+   ```bash
+   npm install
+   npm run build:macos
+   ```
+   *Готовое приложение **`.app`** будет лежать в `src-tauri/target/release/bundle/macos/infotor-tau.app` (а образ **`.dmg`** — в `src-tauri/target/release/bundle/dmg/`).*
+3. Запуск собранного приложения:
+   ```bash
+   open src-tauri/target/release/bundle/macos/infotor-tau.app
+   ```
+
+---
+
+## 🔄 Конвертация XML-дампа (`.xml.xz`) в DuckDB
+
+В каталоге `tools/xml2duckdb` находится консольная утилита на Rust для потоковой конвертации сжатого XML-дампа RuTracker (`.xml.xz`) напрямую в базу `tau_infotor.duckdb` без распаковки архива на диск (требуется установленный `xz`).
+
+1. Соберите утилиту (используя общий кэш `src-tauri/target` для повторного использования `duckdb`):
+   ```bash
+   CARGO_TARGET_DIR=src-tauri/target cargo build --release --manifest-path tools/xml2duckdb/Cargo.toml
+   ```
+
+2. Сконвертируйте архив напрямую в каталог данных приложения на macOS (удалённые раздачи `<del/>` пропускаются по умолчанию; для их включения добавьте `--include-deleted`):
+   ```bash
+   ./src-tauri/target/release/xml2duckdb \
+     /path/to/dump.xml.xz \
+     "$HOME/Library/Application Support/com.w00zy.infotor-tau/tau_infotor.duckdb" \
+     --overwrite
+   ```
+
+3. Проверьте созданную базу данных:
+   ```bash
+   ./src-tauri/target/release/xml2duckdb --verify \
+     "$HOME/Library/Application Support/com.w00zy.infotor-tau/tau_infotor.duckdb"
+   ```
+
+4. Запустите приложение:
+   ```bash
+   open src-tauri/target/release/bundle/macos/infotor-tau.app
+   ```
+
+---
+

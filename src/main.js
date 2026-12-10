@@ -3,6 +3,7 @@ let db = null;
 // Элементы UI
 const searchInput = document.getElementById('searchInput');
 const categorySelect = document.getElementById('categorySelect');
+const subcategorySelect = document.getElementById('subcategorySelect');
 const forumSelect = document.getElementById('forumSelect');
 const limitSelect = document.getElementById('limitSelect');
 const tableHeader = document.getElementById('tableHeader');
@@ -26,6 +27,7 @@ const { invoke } = window.__TAURI__.core;
 // Состояние (State) приложения
 let currentSearch = '';
 let currentCategory = '';
+let currentSubcategory = '';
 let currentForum = '';
 let currentPreset = 'all';
 let currentLimit = 20;
@@ -43,6 +45,8 @@ const forumTopicLink = forumBaseUrl + forumPageQuery;
 // Старт приложения: сразу запрашиваем данные из нашего runtime DuckDB
 async function startApplication() {
   await updateTable();
+  await updateSubcategoriesList();
+  await updateForumsList();
 }
 
 // Функция вызова нативного диалога и запуска импорта
@@ -103,6 +107,7 @@ async function updateTable() {
     const res = await invoke("get_data", {
       search: currentSearch,
       category: currentCategory,
+      subcategory: currentSubcategory,
       forum: currentForum,
       preset: currentPreset,
       limit: currentLimit,
@@ -144,7 +149,37 @@ async function updateTable() {
   }
 }
 
-// Загрузка форумов из реальной БД через DuckDB
+// Загрузка подкатегорий из DuckDB
+async function updateSubcategoriesList() {
+  const selectElement = document.getElementById('subcategorySelect');
+  const template = document.getElementById('forumOptionTemplate');
+  if (!selectElement || !template) return;
+
+  try {
+    const previousSelected = selectElement.value;
+    selectElement.innerHTML = '<option value="">Все подкатегории</option>';
+
+    const subcategories = await invoke("get_subcategories_by_category", {
+      category: currentCategory
+    });
+
+    if (subcategories && subcategories.length > 0) {
+      const fragment = document.createDocumentFragment();
+      subcategories.forEach(subcatName => {
+        const clone = template.content.cloneNode(true);
+        const option = clone.querySelector('[data-field="forum-item"]');
+        option.value = subcatName;
+        option.textContent = subcatName;
+        fragment.appendChild(clone);
+      });
+      selectElement.appendChild(fragment);
+      selectElement.value = previousSelected;
+    }
+  } catch (err) {
+    console.error("Ошибка обновления списка подкатегорий:", err);
+  }
+}
+
 // Загрузка форумов из реальной БД через DuckDB
 async function updateForumsList() {
   const selectElement = document.getElementById('forumSelect');
@@ -160,7 +195,8 @@ async function updateForumsList() {
 
     // Вызываем новую быструю команду Rust
     const forums = await invoke("get_forums_by_category", {
-      category: currentCategory
+      category: currentCategory,
+      subcategory: currentSubcategory
     });
 
     if (forums && forums.length > 0) {
@@ -269,7 +305,10 @@ function renderTableWithGrouping(torrents) {
     });
 
     rowClone.querySelector('[data-field="size"]').textContent = row.size;
-    rowClone.querySelector('[data-field="forum"]').textContent = row.forum;
+    const forumCell = rowClone.querySelector('[data-field="forum"]');
+    const forumLabel = row.subcategory ? `${row.subcategory} — ${row.forum}` : row.forum;
+    forumCell.textContent = forumLabel;
+    forumCell.title = forumLabel;
 
     const dateCell = rowClone.querySelector('[data-field="date"]');
     if (row.date) {
@@ -336,6 +375,18 @@ function showTorrentDetails(torrent) {
   clone.querySelector('[data-field="forum"]').textContent = torrent.forum;
   clone.querySelector('[data-field="category"]').textContent = torrent.category;
 
+  const subcatRow = clone.querySelector('[data-row="subcategory"]');
+  const subcatField = clone.querySelector('[data-field="subcategory"]');
+  if (torrent.subcategory) {
+    subcatField.textContent = torrent.subcategory;
+    subcatRow.style.display = 'flex';
+  } else {
+    subcatRow.style.display = 'none';
+  }
+
+  const descContainer = clone.querySelector('[data-field="description"]');
+  const btnToggleRaw = clone.querySelector('[data-action="toggle-raw"]');
+
   // Находим кнопки внутри клонированного фрагмента
   const btnBack = clone.querySelector('[data-action="back"]');
   const btnMagnet = clone.querySelector('[data-action="magnet"]');
@@ -376,7 +427,200 @@ function showTorrentDetails(torrent) {
   detailsViewContainer.appendChild(clone);
 
   // Показываем контейнер
-  detailsViewContainer.style.display = 'block';
+  detailsViewContainer.style.display = 'flex';
+
+  // Загружаем и распаковываем описание по требованию
+  loadTorrentDescription(torrent.id, descContainer, btnToggleRaw);
+}
+
+// Безопасный DOM-рендерер BBCode (без innerHTML)
+function renderBBCodeToFragment(text) {
+  const root = document.createDocumentFragment();
+  const stack = [{ tag: null, node: root }];
+  const tagRegex = /\[(\/?)(b|i|u|s|size|color|hr|br|spoiler|url|img|quote|code|align|font|pre|list|\*)(?:=([^\]]*))?\]/gi;
+
+  let lastIndex = 0;
+  let match;
+
+  const currentNode = () => stack[stack.length - 1].node;
+
+  const appendText = (str) => {
+    if (!str) return;
+    currentNode().appendChild(document.createTextNode(str));
+  };
+
+  const openExternal = (url) => {
+    if (!/^https?:\/\//i.test(url)) return;
+    invoke("plugin:opener|open_url", { url }).catch(err => console.error(err));
+  };
+
+  while ((match = tagRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      appendText(text.slice(lastIndex, match.index));
+    }
+    lastIndex = tagRegex.lastIndex;
+
+    const isClose = match[1] === '/';
+    const tag = match[2].toLowerCase();
+    const rawAttr = (match[3] || '').trim().replace(/^["']|["']$/g, '');
+
+    if (!isClose) {
+      if (tag === 'hr') {
+        const hr = document.createElement('hr');
+        hr.className = 'bb-hr';
+        currentNode().appendChild(hr);
+      } else if (tag === 'br') {
+        currentNode().appendChild(document.createElement('br'));
+      } else if (tag === '*') {
+        appendText('\n• ');
+      } else if (tag === 'img') {
+        const closeIdx = text.toLowerCase().indexOf('[/img]', lastIndex);
+        if (closeIdx !== -1) {
+          const imgUrl = text.slice(lastIndex, closeIdx).trim();
+          lastIndex = closeIdx + 6;
+          tagRegex.lastIndex = lastIndex;
+          if (/^https?:\/\//i.test(imgUrl)) {
+            const a = document.createElement('a');
+            a.className = 'bb-img-link';
+            a.textContent = '🖼 ' + imgUrl;
+            a.title = 'Открыть изображение в браузере';
+            a.addEventListener('click', (e) => {
+              e.preventDefault();
+              openExternal(imgUrl);
+            });
+            currentNode().appendChild(a);
+          }
+        }
+      } else if (tag === 'url') {
+        const closeIdx = text.toLowerCase().indexOf('[/url]', lastIndex);
+        if (closeIdx !== -1) {
+          const inner = text.slice(lastIndex, closeIdx).trim();
+          lastIndex = closeIdx + 6;
+          tagRegex.lastIndex = lastIndex;
+          const href = rawAttr || inner;
+          if (/^https?:\/\//i.test(href)) {
+            const a = document.createElement('a');
+            a.className = 'bb-link';
+            a.textContent = inner || href;
+            a.title = href;
+            a.addEventListener('click', (e) => {
+              e.preventDefault();
+              openExternal(href);
+            });
+            currentNode().appendChild(a);
+          } else {
+            appendText(inner || href);
+          }
+        }
+      } else if (tag === 'spoiler') {
+        const details = document.createElement('details');
+        details.className = 'bb-spoiler';
+        const summary = document.createElement('summary');
+        summary.textContent = rawAttr || 'Спойлер';
+        const body = document.createElement('div');
+        body.className = 'bb-spoiler-body';
+        details.appendChild(summary);
+        details.appendChild(body);
+        currentNode().appendChild(details);
+        stack.push({ tag, node: body });
+      } else if (tag === 'b' || tag === 'i' || tag === 'u' || tag === 's') {
+        const elName = tag === 'b' ? 'strong' : tag === 'i' ? 'em' : tag;
+        const el = document.createElement(elName);
+        currentNode().appendChild(el);
+        stack.push({ tag, node: el });
+      } else if (tag === 'size') {
+        const span = document.createElement('span');
+        const px = parseInt(rawAttr, 10);
+        if (!isNaN(px) && px >= 10 && px <= 32) {
+          span.style.fontSize = px + 'px';
+        }
+        currentNode().appendChild(span);
+        stack.push({ tag, node: span });
+      } else if (tag === 'color') {
+        const span = document.createElement('span');
+        if (/^[a-zA-Z]+$|^#[0-9a-fA-F]{3,6}$/.test(rawAttr)) {
+          span.style.color = rawAttr;
+        }
+        currentNode().appendChild(span);
+        stack.push({ tag, node: span });
+      } else if (tag === 'quote') {
+        const div = document.createElement('div');
+        div.className = 'bb-quote';
+        if (rawAttr) {
+          const author = document.createElement('strong');
+          author.textContent = rawAttr + ': ';
+          div.appendChild(author);
+        }
+        currentNode().appendChild(div);
+        stack.push({ tag, node: div });
+      } else if (tag === 'code' || tag === 'pre') {
+        const code = document.createElement('code');
+        code.className = 'bb-code';
+        currentNode().appendChild(code);
+        stack.push({ tag, node: code });
+      } else if (tag === 'align' || tag === 'font' || tag === 'list') {
+        const span = document.createElement('span');
+        currentNode().appendChild(span);
+        stack.push({ tag, node: span });
+      }
+    } else {
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tag === tag) {
+          stack.length = i;
+          break;
+        }
+      }
+    }
+  }
+
+  if (lastIndex < text.length) {
+    appendText(text.slice(lastIndex));
+  }
+
+  return root;
+}
+
+async function loadTorrentDescription(fileId, container, toggleBtn) {
+  let showingRaw = false;
+  try {
+    const rawText = await invoke("get_torrent_description", { fileId });
+    if (!rawText) {
+      container.innerHTML = '';
+      const emptySpan = document.createElement('span');
+      emptySpan.className = 'description-status';
+      emptySpan.textContent = 'Описание отсутствует в базе данных.';
+      container.appendChild(emptySpan);
+      return;
+    }
+
+    const renderCurrent = () => {
+      container.innerHTML = '';
+      if (showingRaw) {
+        const pre = document.createElement('pre');
+        pre.className = 'description-raw';
+        pre.textContent = rawText;
+        container.appendChild(pre);
+        toggleBtn.textContent = 'Форматированный вид';
+      } else {
+        container.appendChild(renderBBCodeToFragment(rawText));
+        toggleBtn.textContent = 'Исходный BBCode';
+      }
+    };
+
+    toggleBtn.style.display = 'inline-block';
+    toggleBtn.addEventListener('click', () => {
+      showingRaw = !showingRaw;
+      renderCurrent();
+    });
+
+    renderCurrent();
+  } catch (err) {
+    container.innerHTML = '';
+    const errSpan = document.createElement('span');
+    errSpan.className = 'description-status';
+    errSpan.textContent = 'Ошибка загрузки описания: ' + err;
+    container.appendChild(errSpan);
+  }
 }
 
 // Обновление пагинации с использованием шаблона
@@ -436,8 +680,21 @@ document.addEventListener('click', (e) => {
 
 categorySelect.addEventListener('change', async (e) => {
   currentCategory = e.target.value;
+  currentSubcategory = '';
   currentForum = '';
   currentOffset = 0;
+  subcategorySelect.value = '';
+  forumSelect.value = '';
+  await updateSubcategoriesList();
+  await updateForumsList();
+  await updateTable();
+});
+
+subcategorySelect.addEventListener('change', async (e) => {
+  currentSubcategory = e.target.value;
+  currentForum = '';
+  currentOffset = 0;
+  forumSelect.value = '';
   await updateForumsList();
   await updateTable();
 });

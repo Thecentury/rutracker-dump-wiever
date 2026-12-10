@@ -39,6 +39,12 @@
             </select>
           </div>
           <div class="control-group">
+            <label for="subcategorySelect">Подкатегория</label>
+            <select id="subcategorySelect">
+              <option value="">Все подкатегории</option>
+            </select>
+          </div>
+          <div class="control-group">
             <label for="forumSelect">Форум</label>
             <select id="forumSelect">
               <option value="">Все форумы</option>
@@ -128,8 +134,12 @@
               <span class="info-label">Категория</span>
               <span class="info-value text-badge-cat" data-field="category"></span>
             </div>
+            <div class="info-row" data-row="subcategory">
+              <span class="info-label">Подкатегория</span>
+              <span class="info-value text-badge-subcat" data-field="subcategory"></span>
+            </div>
             <div class="info-row">
-              <span class="info-label">Форум (Подраздел)</span>
+              <span class="info-label">Форум</span>
               <span class="info-value" data-field="forum"></span>
             </div>
           </div>
@@ -144,6 +154,17 @@
             <div class="tech-row">
               <span class="tech-label">Инфо-Хэш (hash_info)</span>
               <div class="tech-code" data-field="hash"></div>
+            </div>
+          </div>
+
+          <!-- Карточка 4: Полное описание раздачи -->
+          <div class="info-card col-span-full">
+            <div class="info-card-header">
+              <div class="info-card-title">описание раздачи</div>
+              <button class="btn-desc-toggle" data-action="toggle-raw" style="display: none;">Исходный BBCode</button>
+            </div>
+            <div class="description-body" data-field="description">
+              <span class="description-status">Загрузка описания...</span>
             </div>
           </div>
 
