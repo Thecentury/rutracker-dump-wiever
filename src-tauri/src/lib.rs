@@ -1,10 +1,165 @@
 use duckdb::Connection;
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
+
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+const MAX_IMAGE_CACHE_ENTRIES: usize = 128;
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .build()
+            .expect("failed to build reqwest client")
+    })
+}
+
+fn image_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        Some("image/bmp")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn extract_origin(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    Some(format!("{}/", &url[..scheme_end + 3 + host_end]))
+}
+
+async fn try_fetch_image_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    referer: Option<&str>,
+) -> Result<(Vec<u8>, &'static str), String> {
+    let mut req = client
+        .get(url)
+        .header(
+            reqwest::header::ACCEPT,
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        );
+    if let Some(r) = referer {
+        req = req.header(reqwest::header::REFERER, r);
+    }
+
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_IMAGE_BYTES {
+            return Err("Image too large".to_string());
+        }
+    }
+
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("Image too large".to_string());
+    }
+
+    let mime = detect_image_mime(&bytes)
+        .ok_or_else(|| "Response is not a valid image (likely HTML redirect)".to_string())?;
+    Ok((bytes.to_vec(), mime))
+}
+
+#[tauri::command]
+async fn fetch_image(url: String) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("Unsupported URL scheme".to_string());
+    }
+
+    if let Ok(cache) = image_cache().lock() {
+        if let Some(data_uri) = cache.get(trimmed) {
+            return Ok(data_uri.clone());
+        }
+    }
+
+    let client = http_client();
+
+    // 1. Try direct fetch (follows up to 10 redirects automatically)
+    let mut result = try_fetch_image_bytes(client, trimmed, None).await;
+
+    // 2. If blocked (e.g. anti-hotlink) or non-image, retry with own origin as Referer
+    if result.is_err() {
+        if let Some(origin) = extract_origin(trimmed) {
+            result = try_fetch_image_bytes(client, trimmed, Some(&origin)).await;
+        }
+    }
+
+    // 3. If original URL was plain http://, try upgrading to https://
+    if result.is_err() && trimmed.starts_with("http://") {
+        let https_url = format!("https://{}", &trimmed[7..]);
+        result = try_fetch_image_bytes(client, &https_url, None).await;
+    }
+
+    let (bytes, mime) = result?;
+    let data_uri = format!("data:{};base64,{}", mime, encode_base64(&bytes));
+
+    if let Ok(mut cache) = image_cache().lock() {
+        if cache.len() >= MAX_IMAGE_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(trimmed.to_string(), data_uri.clone());
+    }
+
+    Ok(data_uri)
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct TorrentRow {
@@ -316,7 +471,8 @@ pub fn run() {
             get_data,
             get_subcategories_by_category,
             get_forums_by_category,
-            get_torrent_description
+            get_torrent_description,
+            fetch_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

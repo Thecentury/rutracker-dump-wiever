@@ -29,6 +29,7 @@ let currentSearch = '';
 let currentCategory = '';
 let currentSubcategory = '';
 let currentForum = '';
+let currentDetailSessionId = 0;
 let currentPreset = 'all';
 let currentLimit = 20;
 let currentOffset = 0;
@@ -395,6 +396,7 @@ function showTorrentDetails(torrent) {
 
   // Навешиваем обработчики событий Tauri
   btnBack.addEventListener('click', function () {
+    currentDetailSessionId++;
     detailsViewContainer.style.display = 'none';
     listViewContainer.style.display = 'flex';
   });
@@ -430,11 +432,12 @@ function showTorrentDetails(torrent) {
   detailsViewContainer.style.display = 'flex';
 
   // Загружаем и распаковываем описание по требованию
-  loadTorrentDescription(torrent.id, descContainer, btnToggleRaw);
+  const sessionId = ++currentDetailSessionId;
+  loadTorrentDescription(torrent.id, descContainer, btnToggleRaw, sessionId);
 }
 
-// Безопасный DOM-рендерер BBCode (без innerHTML)
-function renderBBCodeToFragment(text) {
+// Безопасный DOM-рендерер BBCode (без innerHTML) с асинхронной загрузкой изображений
+function renderBBCodeToFragment(text, imageTasks) {
   const root = document.createDocumentFragment();
   const stack = [{ tag: null, node: root }];
   const tagRegex = /\[(\/?)(b|i|u|s|size|color|hr|br|spoiler|url|img|quote|code|align|font|pre|list|\*)(?:=([^\]]*))?\]/gi;
@@ -443,6 +446,7 @@ function renderBBCodeToFragment(text) {
   let match;
 
   const currentNode = () => stack[stack.length - 1].node;
+  const isInsideUrl = () => stack.some(entry => entry.tag === 'url');
 
   const appendText = (str) => {
     if (!str) return;
@@ -480,36 +484,56 @@ function renderBBCodeToFragment(text) {
           lastIndex = closeIdx + 6;
           tagRegex.lastIndex = lastIndex;
           if (/^https?:\/\//i.test(imgUrl)) {
-            const a = document.createElement('a');
-            a.className = 'bb-img-link';
-            a.textContent = '🖼 ' + imgUrl;
-            a.title = 'Открыть изображение в браузере';
-            a.addEventListener('click', (e) => {
-              e.preventDefault();
-              openExternal(imgUrl);
+            const wrapper = document.createElement('span');
+            wrapper.className = 'bb-img-wrapper';
+            const align = rawAttr.toLowerCase();
+            if (align === 'right') wrapper.classList.add('bb-img-right');
+            else if (align === 'left') wrapper.classList.add('bb-img-left');
+
+            const placeholder = document.createElement('span');
+            placeholder.className = 'bb-img-loading';
+            placeholder.textContent = '🖼 Загрузка изображения...';
+            wrapper.appendChild(placeholder);
+            currentNode().appendChild(wrapper);
+
+            imageTasks.push({
+              url: imgUrl,
+              wrapper,
+              insideLink: isInsideUrl(),
+              openExternal
             });
-            currentNode().appendChild(a);
           }
         }
       } else if (tag === 'url') {
-        const closeIdx = text.toLowerCase().indexOf('[/url]', lastIndex);
-        if (closeIdx !== -1) {
-          const inner = text.slice(lastIndex, closeIdx).trim();
-          lastIndex = closeIdx + 6;
-          tagRegex.lastIndex = lastIndex;
-          const href = rawAttr || inner;
-          if (/^https?:\/\//i.test(href)) {
-            const a = document.createElement('a');
-            a.className = 'bb-link';
-            a.textContent = inner || href;
-            a.title = href;
-            a.addEventListener('click', (e) => {
-              e.preventDefault();
-              openExternal(href);
-            });
-            currentNode().appendChild(a);
-          } else {
-            appendText(inner || href);
+        if (rawAttr && /^https?:\/\//i.test(rawAttr)) {
+          const a = document.createElement('a');
+          a.className = 'bb-link';
+          a.title = rawAttr;
+          a.addEventListener('click', (e) => {
+            e.preventDefault();
+            openExternal(rawAttr);
+          });
+          currentNode().appendChild(a);
+          stack.push({ tag: 'url', node: a });
+        } else {
+          const closeIdx = text.toLowerCase().indexOf('[/url]', lastIndex);
+          if (closeIdx !== -1) {
+            const inner = text.slice(lastIndex, closeIdx).trim();
+            lastIndex = closeIdx + 6;
+            tagRegex.lastIndex = lastIndex;
+            if (/^https?:\/\//i.test(inner)) {
+              const a = document.createElement('a');
+              a.className = 'bb-link';
+              a.textContent = inner;
+              a.title = inner;
+              a.addEventListener('click', (e) => {
+                e.preventDefault();
+                openExternal(inner);
+              });
+              currentNode().appendChild(a);
+            } else {
+              appendText(inner);
+            }
           }
         }
       } else if (tag === 'spoiler') {
@@ -580,10 +604,58 @@ function renderBBCodeToFragment(text) {
   return root;
 }
 
-async function loadTorrentDescription(fileId, container, toggleBtn) {
+function runImageLoadQueue(tasks, sessionId) {
+  const MAX_CONCURRENCY = 4;
+  let nextIdx = 0;
+
+  async function worker() {
+    while (nextIdx < tasks.length) {
+      if (sessionId !== currentDetailSessionId) return;
+      const task = tasks[nextIdx++];
+      try {
+        const dataUri = await invoke("fetch_image", { url: task.url });
+        if (sessionId !== currentDetailSessionId) return;
+        const img = document.createElement('img');
+        img.className = 'bb-img';
+        img.src = dataUri;
+        img.alt = '';
+        img.title = task.insideLink ? task.url : 'Кликните для увеличения/уменьшения';
+        if (!task.insideLink) {
+          img.addEventListener('click', () => {
+            img.classList.toggle('bb-img-expanded');
+          });
+        }
+        task.wrapper.innerHTML = '';
+        task.wrapper.appendChild(img);
+      } catch (_err) {
+        if (sessionId !== currentDetailSessionId) return;
+        task.wrapper.innerHTML = '';
+        const fallback = document.createElement('a');
+        fallback.className = 'bb-img-link';
+        fallback.textContent = '🖼 ' + task.url + ' (недоступно)';
+        fallback.title = 'Не удалось загрузить изображение; нажмите, чтобы открыть в браузере';
+        fallback.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          task.openExternal(task.url);
+        });
+        task.wrapper.appendChild(fallback);
+      }
+    }
+  }
+
+  const workerCount = Math.min(MAX_CONCURRENCY, tasks.length);
+  for (let i = 0; i < workerCount; i++) {
+    worker();
+  }
+}
+
+async function loadTorrentDescription(fileId, container, toggleBtn, sessionId) {
   let showingRaw = false;
   try {
     const rawText = await invoke("get_torrent_description", { fileId });
+    if (sessionId !== currentDetailSessionId) return;
+
     if (!rawText) {
       container.innerHTML = '';
       const emptySpan = document.createElement('span');
@@ -602,8 +674,12 @@ async function loadTorrentDescription(fileId, container, toggleBtn) {
         container.appendChild(pre);
         toggleBtn.textContent = 'Форматированный вид';
       } else {
-        container.appendChild(renderBBCodeToFragment(rawText));
+        const imageTasks = [];
+        container.appendChild(renderBBCodeToFragment(rawText, imageTasks));
         toggleBtn.textContent = 'Исходный BBCode';
+        if (imageTasks.length > 0) {
+          runImageLoadQueue(imageTasks, sessionId);
+        }
       }
     };
 
@@ -615,6 +691,7 @@ async function loadTorrentDescription(fileId, container, toggleBtn) {
 
     renderCurrent();
   } catch (err) {
+    if (sessionId !== currentDetailSessionId) return;
     container.innerHTML = '';
     const errSpan = document.createElement('span');
     errSpan.className = 'description-status';
