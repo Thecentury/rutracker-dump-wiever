@@ -33,10 +33,16 @@
             <button id="btnBrowseDb" class="btn-browse">📂 Импорт базы DB3</button>
           </div>
           <div class="control-group">
-            <label for="categorySelect">Категория</label>
-            <select id="categorySelect">
-              <option value="">Все категории</option>
-            </select>
+            <div class="category-header-row">
+              <label>Категории поиска <span id="categoryCountBadge" class="category-count-badge"></span></label>
+              <div class="category-bulk-actions">
+                <button type="button" id="btnSelectAllCategories" class="btn-mini">Все</button>
+                <button type="button" id="btnClearCategories" class="btn-mini">Сброс</button>
+              </div>
+            </div>
+            <div id="categoryCheckboxList" class="category-checkbox-list">
+              <span class="category-list-empty">Загрузка...</span>
+            </div>
           </div>
           <div class="control-group">
             <label for="subcategorySelect">Подкатегория</label>
@@ -74,6 +80,9 @@
       <button id="btnLarge">Крупные (> 10 ГБ)</button>
       <button id="btnSmall">Мелкие (< 500 МБ)</button>
     </div>
+
+    <!-- Панель активных фильтров (категории / подкатегория / форум) -->
+    <div id="activeFiltersBar" class="active-filters-bar" style="display: none;"></div>
 
     <!-- Таблица (4 колонки, без действий) -->
     <div class="table-container">

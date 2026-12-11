@@ -181,6 +181,39 @@ fn get_db_path(app: &AppHandle) -> PathBuf {
     path
 }
 
+fn get_ui_state_path(app: &AppHandle) -> PathBuf {
+    let mut path = app.path().app_data_dir().unwrap_or_default();
+    let _ = fs::create_dir_all(&path);
+    path.push("ui_state.json");
+    path
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct UiState {
+    selected_categories: Vec<String>,
+}
+
+#[tauri::command]
+async fn load_selected_categories(app: AppHandle) -> Result<Vec<String>, String> {
+    let path = get_ui_state_path(&app);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let state: UiState = serde_json::from_str(&text).unwrap_or_default();
+    Ok(state.selected_categories)
+}
+
+#[tauri::command]
+async fn save_selected_categories(app: AppHandle, categories: Vec<String>) -> Result<(), String> {
+    let path = get_ui_state_path(&app);
+    let state = UiState {
+        selected_categories: categories,
+    };
+    let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| e.to_string())
+}
+
 // Инициализация структуры таблиц базы данных
 fn init_duckdb_schema(conn: &Connection) -> Result<(), duckdb::Error> {
     conn.execute_batch(
@@ -223,7 +256,7 @@ async fn import_sqlite(app: AppHandle, sqlite_path: PathBuf) -> Result<String, S
 #[tauri::command]
 async fn get_subcategories_by_category(
     app: AppHandle,
-    category: String,
+    categories: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     let db_path = get_db_path(&app);
     let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
@@ -234,9 +267,13 @@ async fn get_subcategories_by_category(
             .to_string();
     let mut params: Vec<String> = Vec::new();
 
-    if !category.is_empty() {
-        query.push_str(" AND category_id = ?");
-        params.push(category);
+    if let Some(cats) = categories {
+        let non_empty: Vec<String> = cats.into_iter().filter(|c| !c.is_empty()).collect();
+        if !non_empty.is_empty() {
+            let placeholders = vec!["?"; non_empty.len()].join(", ");
+            query.push_str(&format!(" AND category_id IN ({})", placeholders));
+            params.extend(non_empty);
+        }
     }
     query.push_str(" ORDER BY subcategory ASC");
 
@@ -256,7 +293,7 @@ async fn get_subcategories_by_category(
 #[tauri::command]
 async fn get_forums_by_category(
     app: AppHandle,
-    category: String,
+    categories: Option<Vec<String>>,
     subcategory: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let db_path = get_db_path(&app);
@@ -267,9 +304,13 @@ async fn get_forums_by_category(
         "SELECT DISTINCT name_forum FROM forum WHERE name_forum IS NOT NULL".to_string();
     let mut params: Vec<String> = Vec::new();
 
-    if !category.is_empty() {
-        query.push_str(" AND category_id = ?");
-        params.push(category);
+    if let Some(cats) = categories {
+        let non_empty: Vec<String> = cats.into_iter().filter(|c| !c.is_empty()).collect();
+        if !non_empty.is_empty() {
+            let placeholders = vec!["?"; non_empty.len()].join(", ");
+            query.push_str(&format!(" AND category_id IN ({})", placeholders));
+            params.extend(non_empty);
+        }
     }
     if let Some(subcat) = subcategory {
         if !subcat.is_empty() {
@@ -325,7 +366,8 @@ async fn get_torrent_description(app: AppHandle, file_id: i64) -> Result<Option<
 async fn get_data(
     app: AppHandle,
     search: String,
-    category: String,
+    categories: Option<Vec<String>>,
+    category_name: Option<String>,
     subcategory: Option<String>,
     forum: String,
     preset: String,
@@ -346,9 +388,18 @@ async fn get_data(
         filter_conditions.push_str(" AND t.title ILIKE ? ");
         query_params.push(format!("%{}%", search));
     }
-    if !category.is_empty() {
-        filter_conditions.push_str(" AND c.code_category = ? ");
-        query_params.push(category);
+    if let Some(cat_name) = category_name {
+        if !cat_name.is_empty() {
+            filter_conditions.push_str(" AND c.name_category = ? ");
+            query_params.push(cat_name);
+        }
+    } else if let Some(cats) = categories {
+        let non_empty: Vec<String> = cats.into_iter().filter(|c| !c.is_empty()).collect();
+        if !non_empty.is_empty() {
+            let placeholders = vec!["?"; non_empty.len()].join(", ");
+            filter_conditions.push_str(&format!(" AND c.code_category IN ({}) ", placeholders));
+            query_params.extend(non_empty);
+        }
     }
     if let Some(subcat) = subcategory {
         if !subcat.is_empty() {
@@ -463,6 +514,7 @@ pub fn run() {
                 if let Some(icon) = app.default_window_icon() {
                     let _ = window.set_icon(icon.clone());
                 }
+                let _ = window.maximize();
             }
             Ok(())
         })
@@ -472,7 +524,9 @@ pub fn run() {
             get_subcategories_by_category,
             get_forums_by_category,
             get_torrent_description,
-            fetch_image
+            fetch_image,
+            load_selected_categories,
+            save_selected_categories
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

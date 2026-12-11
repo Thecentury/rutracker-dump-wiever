@@ -116,10 +116,158 @@ button:disabled {
   border: 1px solid #ced4da;
   border-radius: 4px;
   padding: 15px;
-  box-shadow: 0 4px 8px rgba(0,0,0,0.1);
+  box-shadow: 0 4px 12px rgba(0,0,0,0.12);
   z-index: 100;
   display: none; /* Управляется через JS */
-  width: 260px;
+  width: 320px;
+}
+
+.category-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.category-count-badge {
+  font-weight: 700;
+  color: #007bff;
+}
+
+.category-bulk-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.btn-mini {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  color: #495057;
+}
+
+.category-checkbox-list {
+  max-height: 210px;
+  overflow-y: auto;
+  border: 1px solid #ced4da;
+  border-radius: 4px;
+  padding: 6px 8px;
+  background-color: #fafafa;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.category-checkbox-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: #212529;
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+.category-checkbox-item:hover {
+  background-color: #e9ecef;
+}
+
+.category-checkbox-item input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.category-list-empty {
+  font-size: 12px;
+  color: #6c757d;
+}
+
+/* Панель активных фильтров */
+.active-filters-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background-color: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.filter-chip.filter-chip-subcat {
+  background-color: #f0fdf4;
+  color: #15803d;
+  border-color: #bbf7d0;
+}
+
+.filter-chip.filter-chip-forum {
+  background-color: #fef3c7;
+  color: #92400e;
+  border-color: #fde68a;
+}
+
+.filter-chip-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 0 2px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.filter-chip-close:hover {
+  background: transparent;
+  opacity: 0.7;
+}
+
+/* Кликабельные заголовки категорий и ссылки на подкатегорию/форум в таблице */
+.category-group-cell {
+  background-color: #e9ecef;
+  font-weight: 600;
+  color: #343a40;
+  padding: 8px 10px;
+}
+
+.category-group-link {
+  color: #1e293b;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.category-group-link:hover {
+  color: #007bff;
+  text-decoration: underline;
+}
+
+.inline-filter-link {
+  color: #495057;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.inline-filter-link:hover {
+  color: #007bff;
+  text-decoration: underline;
+}
+
+.inline-filter-sep {
+  color: #adb5bd;
+  margin: 0 4px;
 }
 
 .settings-dropdown.show {

@@ -129,6 +129,16 @@
   border: 1px solid #dbeafe;
 }
 
+.clickable-filter {
+  cursor: pointer;
+  transition: opacity 0.15s ease, text-decoration 0.15s ease;
+}
+
+.clickable-filter:hover {
+  opacity: 0.8;
+  text-decoration: underline;
+}
+
 /* Технический блок кодов на всю ширину */
 .tech-row {
   margin-bottom: 14px;

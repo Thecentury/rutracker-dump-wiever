@@ -2,7 +2,11 @@ let db = null;
 
 // Элементы UI
 const searchInput = document.getElementById('searchInput');
-const categorySelect = document.getElementById('categorySelect');
+const categoryCheckboxList = document.getElementById('categoryCheckboxList');
+const categoryCountBadge = document.getElementById('categoryCountBadge');
+const btnSelectAllCategories = document.getElementById('btnSelectAllCategories');
+const btnClearCategories = document.getElementById('btnClearCategories');
+const activeFiltersBar = document.getElementById('activeFiltersBar');
 const subcategorySelect = document.getElementById('subcategorySelect');
 const forumSelect = document.getElementById('forumSelect');
 const limitSelect = document.getElementById('limitSelect');
@@ -26,7 +30,10 @@ const { invoke } = window.__TAURI__.core;
 
 // Состояние (State) приложения
 let currentSearch = '';
-let currentCategory = '';
+let selectedCategories = []; // Массив code_category (сохраняется между запусками)
+let allCategories = [];      // [{ code, name }, ...]
+let browseCategoryName = ''; // Временный просмотр одной категории (не затирает selectedCategories)
+let isBrowsingSingle = false; // Временный просмотр категории/подкатегории/форума
 let currentSubcategory = '';
 let currentForum = '';
 let currentDetailSessionId = 0;
@@ -43,8 +50,295 @@ const forumPageQuery = "/forum/viewtopic.php?t=";
 // Склеиваем итоговую константу
 const forumTopicLink = forumBaseUrl + forumPageQuery;
 
-// Старт приложения: сразу запрашиваем данные из нашего runtime DuckDB
+// Сохранение и загрузка выбранных категорий между запусками приложения
+async function loadPersistedCategories() {
+  try {
+    const saved = await invoke("load_selected_categories");
+    if (Array.isArray(saved)) {
+      selectedCategories = saved.map(String).filter(Boolean);
+      return;
+    }
+  } catch (err) {
+    console.error("Ошибка загрузки сохраненных категорий:", err);
+  }
+  try {
+    const fallback = JSON.parse(localStorage.getItem('infotor_selected_categories') || '[]');
+    if (Array.isArray(fallback)) {
+      selectedCategories = fallback.map(String).filter(Boolean);
+    }
+  } catch (_e) {}
+}
+
+async function persistSelectedCategories() {
+  try {
+    localStorage.setItem('infotor_selected_categories', JSON.stringify(selectedCategories));
+  } catch (_e) {}
+  try {
+    await invoke("save_selected_categories", { categories: selectedCategories });
+  } catch (err) {
+    console.error("Ошибка сохранения категорий:", err);
+  }
+}
+
+function getEffectiveCategoryCodes() {
+  if (browseCategoryName) {
+    const found = allCategories.find(c => c.name === browseCategoryName);
+    return found ? [found.code] : [];
+  }
+  if (isBrowsingSingle) {
+    return [];
+  }
+  return selectedCategories;
+}
+
+function updateCategoryCountBadge() {
+  if (!categoryCountBadge) return;
+  categoryCountBadge.textContent = selectedCategories.length > 0
+    ? `(${selectedCategories.length})`
+    : '(все)';
+}
+
+function renderCategoryCheckboxes() {
+  if (!categoryCheckboxList) return;
+  categoryCheckboxList.innerHTML = '';
+
+  if (!allCategories || allCategories.length === 0) {
+    const empty = document.createElement('span');
+    empty.className = 'category-list-empty';
+    empty.textContent = 'Нет категорий';
+    categoryCheckboxList.appendChild(empty);
+    updateCategoryCountBadge();
+    return;
+  }
+
+  const selectedSet = new Set(selectedCategories);
+  const fragment = document.createDocumentFragment();
+
+  allCategories.forEach(cat => {
+    const label = document.createElement('label');
+    label.className = 'category-checkbox-item';
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = cat.code;
+    checkbox.checked = selectedSet.has(cat.code);
+
+    checkbox.addEventListener('change', async () => {
+      if (checkbox.checked) {
+        if (!selectedCategories.includes(cat.code)) {
+          selectedCategories.push(cat.code);
+        }
+      } else {
+        selectedCategories = selectedCategories.filter(c => c !== cat.code);
+      }
+      browseCategoryName = '';
+      isBrowsingSingle = false;
+      currentSubcategory = '';
+      currentForum = '';
+      currentOffset = 0;
+      subcategorySelect.value = '';
+      forumSelect.value = '';
+      updateCategoryCountBadge();
+      await persistSelectedCategories();
+      await updateSubcategoriesList();
+      await updateForumsList();
+      await updateTable();
+    });
+
+    const text = document.createElement('span');
+    text.textContent = cat.name;
+
+    label.appendChild(checkbox);
+    label.appendChild(text);
+    fragment.appendChild(label);
+  });
+
+  categoryCheckboxList.appendChild(fragment);
+  updateCategoryCountBadge();
+}
+
+function renderActiveFiltersBar() {
+  if (!activeFiltersBar) return;
+  activeFiltersBar.innerHTML = '';
+
+  const chips = [];
+
+  if (browseCategoryName) {
+    chips.push({
+      label: `📁 Категория: ${browseCategoryName}`,
+      cls: 'filter-chip',
+      onClear: async () => {
+        browseCategoryName = '';
+        isBrowsingSingle = false;
+        currentSubcategory = '';
+        currentForum = '';
+        currentOffset = 0;
+        subcategorySelect.value = '';
+        forumSelect.value = '';
+        await updateSubcategoriesList();
+        await updateForumsList();
+        await updateTable();
+      }
+    });
+  } else if (!isBrowsingSingle && selectedCategories.length > 0) {
+    const names = selectedCategories
+      .map(code => {
+        const found = allCategories.find(c => c.code === code);
+        return found ? found.name : code;
+      });
+    const summary = names.length <= 2
+      ? names.join(', ')
+      : `${names.slice(0, 2).join(', ')} +${names.length - 2}`;
+    chips.push({
+      label: `🔍 Категории (${selectedCategories.length}): ${summary}`,
+      cls: 'filter-chip',
+      onClear: async () => {
+        selectedCategories = [];
+        currentSubcategory = '';
+        currentForum = '';
+        currentOffset = 0;
+        subcategorySelect.value = '';
+        forumSelect.value = '';
+        renderCategoryCheckboxes();
+        await persistSelectedCategories();
+        await updateSubcategoriesList();
+        await updateForumsList();
+        await updateTable();
+      }
+    });
+  }
+
+  if (currentSubcategory) {
+    chips.push({
+      label: `🏷 Подкатегория: ${currentSubcategory}`,
+      cls: 'filter-chip filter-chip-subcat',
+      onClear: async () => {
+        currentSubcategory = '';
+        currentForum = '';
+        if (!browseCategoryName) isBrowsingSingle = false;
+        currentOffset = 0;
+        subcategorySelect.value = '';
+        forumSelect.value = '';
+        await updateSubcategoriesList();
+        await updateForumsList();
+        await updateTable();
+      }
+    });
+  }
+
+  if (currentForum) {
+    chips.push({
+      label: `💬 Форум: ${currentForum}`,
+      cls: 'filter-chip filter-chip-forum',
+      onClear: async () => {
+        currentForum = '';
+        if (!browseCategoryName && !currentSubcategory) isBrowsingSingle = false;
+        currentOffset = 0;
+        forumSelect.value = '';
+        await updateSubcategoriesList();
+        await updateForumsList();
+        await updateTable();
+      }
+    });
+  }
+
+  if (chips.length === 0) {
+    activeFiltersBar.style.display = 'none';
+    return;
+  }
+
+  chips.forEach(chip => {
+    const el = document.createElement('span');
+    el.className = chip.cls;
+
+    const text = document.createElement('span');
+    text.textContent = chip.label;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'filter-chip-close';
+    btn.textContent = '×';
+    btn.title = 'Сбросить фильтр';
+    btn.addEventListener('click', chip.onClear);
+
+    el.appendChild(text);
+    el.appendChild(btn);
+    activeFiltersBar.appendChild(el);
+  });
+
+  activeFiltersBar.style.display = 'flex';
+}
+
+function resetSortToDateDesc() {
+  currentSortBy = 'Дата';
+  currentSortOrder = 'desc';
+  tableHeader.innerHTML = '';
+}
+
+function returnToListView() {
+  currentDetailSessionId++;
+  document.getElementById('detailsViewContainer').style.display = 'none';
+  document.getElementById('listViewContainer').style.display = 'flex';
+}
+
+// Быстрый просмотр всех раздач конкретной категории / подкатегории / форума (сортировка по дате DESC)
+async function browseByCategory(categoryName) {
+  if (!categoryName) return;
+  returnToListView();
+  currentSearch = '';
+  searchInput.value = '';
+  browseCategoryName = categoryName;
+  isBrowsingSingle = true;
+  currentSubcategory = '';
+  currentForum = '';
+  currentOffset = 0;
+  subcategorySelect.value = '';
+  forumSelect.value = '';
+  resetSortToDateDesc();
+  await updateSubcategoriesList();
+  await updateForumsList();
+  await updateTable();
+}
+
+async function browseBySubcategory(subcategoryName) {
+  if (!subcategoryName) return;
+  returnToListView();
+  currentSearch = '';
+  searchInput.value = '';
+  browseCategoryName = '';
+  isBrowsingSingle = true;
+  currentSubcategory = subcategoryName;
+  currentForum = '';
+  currentOffset = 0;
+  forumSelect.value = '';
+  resetSortToDateDesc();
+  await updateSubcategoriesList();
+  subcategorySelect.value = subcategoryName;
+  await updateForumsList();
+  await updateTable();
+}
+
+async function browseByForum(forumName) {
+  if (!forumName) return;
+  returnToListView();
+  currentSearch = '';
+  searchInput.value = '';
+  browseCategoryName = '';
+  isBrowsingSingle = true;
+  currentSubcategory = '';
+  currentForum = forumName;
+  currentOffset = 0;
+  subcategorySelect.value = '';
+  resetSortToDateDesc();
+  await updateSubcategoriesList();
+  await updateForumsList();
+  forumSelect.value = forumName;
+  await updateTable();
+}
+
+// Старт приложения: загружаем сохраненные категории и запрашиваем данные из DuckDB
 async function startApplication() {
+  await loadPersistedCategories();
   await updateTable();
   await updateSubcategoriesList();
   await updateForumsList();
@@ -107,7 +401,8 @@ async function updateTable() {
   try {
     const res = await invoke("get_data", {
       search: currentSearch,
-      category: currentCategory,
+      categories: isBrowsingSingle ? null : selectedCategories,
+      categoryName: browseCategoryName || null,
       subcategory: currentSubcategory,
       forum: currentForum,
       preset: currentPreset,
@@ -118,15 +413,20 @@ async function updateTable() {
     });
 
     totalRows = res.total;
-    // Заполнение выпадающего списка категорий (если он пуст)
-    if (categorySelect.children.length <= 1 && res.categories && res.categories.length > 0) {
-      res.categories.forEach(cat => {
-        const option = document.createElement('option');
-        option.value = cat.code;
-        option.textContent = cat.name;
-        categorySelect.appendChild(option);
-      });
+    // Заполнение списка категорий (если он пуст)
+    if (allCategories.length === 0 && res.categories && res.categories.length > 0) {
+      allCategories = res.categories;
+      // Удаляем несуществующие коды из сохраненного выбора, если база сменилась
+      const validCodes = new Set(allCategories.map(c => c.code));
+      const filtered = selectedCategories.filter(c => validCodes.has(c));
+      if (filtered.length !== selectedCategories.length) {
+        selectedCategories = filtered;
+        await persistSelectedCategories();
+      }
+      renderCategoryCheckboxes();
     }
+
+    renderActiveFiltersBar();
 
     // Рендерим полученные строки торрентов
     renderTableWithGrouping(res.torrents);
@@ -161,7 +461,7 @@ async function updateSubcategoriesList() {
     selectElement.innerHTML = '<option value="">Все подкатегории</option>';
 
     const subcategories = await invoke("get_subcategories_by_category", {
-      category: currentCategory
+      categories: getEffectiveCategoryCodes()
     });
 
     if (subcategories && subcategories.length > 0) {
@@ -196,7 +496,7 @@ async function updateForumsList() {
 
     // Вызываем новую быструю команду Rust
     const forums = await invoke("get_forums_by_category", {
-      category: currentCategory,
+      categories: getEffectiveCategoryCodes(),
       subcategory: currentSubcategory
     });
 
@@ -267,13 +567,22 @@ function renderTableWithGrouping(torrents) {
   torrents.forEach(row => {
     const currentCategoryName = row.category || 'Без категории';
 
-    // Рендеринг разделителя категории
+    // Рендеринг разделителя категории (кликабельный для просмотра категории по дате DESC)
     if (currentCategoryName !== lastCategory) {
       const catClone = categoryTemplate.content.cloneNode(true);
       const catCell = catClone.querySelector('[data-field="category-name"]');
 
       catCell.colSpan = visibleHeaders.length;
-      catCell.textContent = '📁 Категория: ' + currentCategoryName;
+      catCell.textContent = '';
+      const catLink = document.createElement('a');
+      catLink.className = 'category-group-link';
+      catLink.textContent = '📁 Категория: ' + currentCategoryName;
+      catLink.title = 'Показать раздачи категории (сначала новые)';
+      catLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (row.category) browseByCategory(row.category);
+      });
+      catCell.appendChild(catLink);
 
       fragment.appendChild(catClone);
       lastCategory = currentCategoryName;
@@ -308,8 +617,37 @@ function renderTableWithGrouping(torrents) {
     rowClone.querySelector('[data-field="size"]').textContent = row.size;
     const forumCell = rowClone.querySelector('[data-field="forum"]');
     const forumLabel = row.subcategory ? `${row.subcategory} — ${row.forum}` : row.forum;
-    forumCell.textContent = forumLabel;
+    forumCell.textContent = '';
     forumCell.title = forumLabel;
+
+    if (row.subcategory) {
+      const subLink = document.createElement('a');
+      subLink.className = 'inline-filter-link';
+      subLink.textContent = row.subcategory;
+      subLink.title = `Показать подкатегорию «${row.subcategory}» (сначала новые)`;
+      subLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        browseBySubcategory(row.subcategory);
+      });
+      forumCell.appendChild(subLink);
+
+      const sep = document.createElement('span');
+      sep.className = 'inline-filter-sep';
+      sep.textContent = '—';
+      forumCell.appendChild(sep);
+    }
+
+    if (row.forum) {
+      const fLink = document.createElement('a');
+      fLink.className = 'inline-filter-link';
+      fLink.textContent = row.forum;
+      fLink.title = `Показать форум «${row.forum}» (сначала новые)`;
+      fLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        browseByForum(row.forum);
+      });
+      forumCell.appendChild(fLink);
+    }
 
     const dateCell = rowClone.querySelector('[data-field="date"]');
     if (row.date) {
@@ -373,13 +711,29 @@ function showTorrentDetails(torrent) {
   }
 
 
-  clone.querySelector('[data-field="forum"]').textContent = torrent.forum;
-  clone.querySelector('[data-field="category"]').textContent = torrent.category;
+  const forumField = clone.querySelector('[data-field="forum"]');
+  forumField.textContent = torrent.forum;
+  if (torrent.forum) {
+    forumField.classList.add('clickable-filter');
+    forumField.title = 'Показать все раздачи этого форума (сначала новые)';
+    forumField.addEventListener('click', () => browseByForum(torrent.forum));
+  }
+
+  const categoryField = clone.querySelector('[data-field="category"]');
+  categoryField.textContent = torrent.category;
+  if (torrent.category) {
+    categoryField.classList.add('clickable-filter');
+    categoryField.title = 'Показать все раздачи этой категории (сначала новые)';
+    categoryField.addEventListener('click', () => browseByCategory(torrent.category));
+  }
 
   const subcatRow = clone.querySelector('[data-row="subcategory"]');
   const subcatField = clone.querySelector('[data-field="subcategory"]');
   if (torrent.subcategory) {
     subcatField.textContent = torrent.subcategory;
+    subcatField.classList.add('clickable-filter');
+    subcatField.title = 'Показать все раздачи этой подкатегории (сначала новые)';
+    subcatField.addEventListener('click', () => browseBySubcategory(torrent.subcategory));
     subcatRow.style.display = 'flex';
   } else {
     subcatRow.style.display = 'none';
@@ -755,13 +1109,33 @@ document.addEventListener('click', (e) => {
   }
 });
 
-categorySelect.addEventListener('change', async (e) => {
-  currentCategory = e.target.value;
+btnSelectAllCategories.addEventListener('click', async () => {
+  selectedCategories = allCategories.map(c => c.code);
+  browseCategoryName = '';
+  isBrowsingSingle = false;
   currentSubcategory = '';
   currentForum = '';
   currentOffset = 0;
   subcategorySelect.value = '';
   forumSelect.value = '';
+  renderCategoryCheckboxes();
+  await persistSelectedCategories();
+  await updateSubcategoriesList();
+  await updateForumsList();
+  await updateTable();
+});
+
+btnClearCategories.addEventListener('click', async () => {
+  selectedCategories = [];
+  browseCategoryName = '';
+  isBrowsingSingle = false;
+  currentSubcategory = '';
+  currentForum = '';
+  currentOffset = 0;
+  subcategorySelect.value = '';
+  forumSelect.value = '';
+  renderCategoryCheckboxes();
+  await persistSelectedCategories();
   await updateSubcategoriesList();
   await updateForumsList();
   await updateTable();
@@ -772,6 +1146,7 @@ subcategorySelect.addEventListener('change', async (e) => {
   currentForum = '';
   currentOffset = 0;
   forumSelect.value = '';
+  if (currentSubcategory) resetSortToDateDesc();
   await updateForumsList();
   await updateTable();
 });
@@ -779,6 +1154,7 @@ subcategorySelect.addEventListener('change', async (e) => {
 forumSelect.addEventListener('change', async (e) => {
   currentForum = e.target.value;
   currentOffset = 0;
+  if (currentForum) resetSortToDateDesc();
   await updateTable();
 });
 
