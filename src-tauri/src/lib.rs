@@ -514,7 +514,6 @@ pub fn run() {
                 if let Some(icon) = app.default_window_icon() {
                     let _ = window.set_icon(icon.clone());
                 }
-                let _ = window.maximize();
             }
             Ok(())
         })
